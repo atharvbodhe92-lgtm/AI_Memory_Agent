@@ -1,3 +1,4 @@
+import json
 import os
 import streamlit as st
 from dotenv import load_dotenv
@@ -14,8 +15,52 @@ if not api_key:
     st.stop()
 
 MODEL_NAME = "gemini-3.5-flash-lite"
-USER_ID = "atharv"
-USER_FILTER = {"user_id": USER_ID}
+EMBEDDING_MODEL = "gemini-embedding-001"
+METADATA_FILE = "memory_metadata.json"
+
+# "Personal" la "atharv" thevlay mhanje tujhya aadhichya memories safe rahatil
+PROFILES = {
+    "Personal": "atharv",
+    "B.Tech Study": "atharv_study",
+    "Student Web Solutions": "atharv_work",
+}
+
+
+def load_metadata():
+    if not os.path.exists(METADATA_FILE):
+        save_metadata(EMBEDDING_MODEL)
+        return {"embedding_model": EMBEDDING_MODEL}
+    with open(METADATA_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_metadata(model_name):
+    with open(METADATA_FILE, "w", encoding="utf-8") as f:
+        json.dump({"embedding_model": model_name}, f, indent=2)
+
+
+def get_user_memories(memory_obj, uid):
+    try:
+        res = memory_obj.get_all(filters={"user_id": uid})
+    except TypeError:
+        res = memory_obj.get_all(user_id=uid)
+    return res.get("results", []) if isinstance(res, dict) else res
+
+
+def reembed_all_memories(memory_obj):
+    for uid in PROFILES.values():
+        items = get_user_memories(memory_obj, uid)
+        texts = [item["memory"] for item in items if item.get("memory")]
+        for item in items:
+            if item.get("id"):
+                memory_obj.delete(item["id"])
+        for text in texts:
+            try:
+                memory_obj.add(text, user_id=uid, infer=False)
+            except TypeError:
+                memory_obj.add(text, user_id=uid)
+    save_metadata(EMBEDDING_MODEL)
+
 
 @st.cache_resource
 def init_agent():
@@ -31,7 +76,7 @@ def init_agent():
         "embedder": {
             "provider": "gemini",
             "config": {
-                "model": "gemini-embedding-001",
+                "model": EMBEDDING_MODEL,
                 "embedding_dims": 768,
             },
         },
@@ -48,37 +93,68 @@ def init_agent():
     client = genai.Client(api_key=api_key)
     return memory, client
 
-memory, client = init_agent()
 
-# --- Sidebar: Saved Memories ---
+memory, client = init_agent()
+metadata = load_metadata()
+saved_embed_model = metadata.get("embedding_model")
+
+# --- Sidebar: Profile, Tracking & Saved Memories ---
 with st.sidebar:
     st.title("🧠 Agent Memory")
-    st.caption("Local Qdrant DB madhe save zalelya goshti:")
+
+    # 1. Multi-Profile Switcher
+    selected_profile = st.selectbox("👤 Active Profile", list(PROFILES.keys()))
+    current_user_id = PROFILES[selected_profile]
+    user_filter = {"user_id": current_user_id}
+
+    if st.session_state.get("active_profile") != selected_profile:
+        st.session_state.active_profile = selected_profile
+        st.session_state.messages = []
+
+    # 2. Embedding Model Version Tracking
+    if saved_embed_model != EMBEDDING_MODEL:
+        st.warning(
+            f"Embedding model badlala aahe!\n"
+            f"Saved: `{saved_embed_model}` -> Current: `{EMBEDDING_MODEL}`"
+        )
+        if st.button("🔁 Re-embed All Memories", use_container_width=True):
+            with st.spinner("Memories re-embed hot aahet..."):
+                reembed_all_memories(memory)
+            st.success("Re-embedding purna zala!")
+            st.rerun()
+    else:
+        st.caption(f"Embedder: `{EMBEDDING_MODEL}` ✅")
+
+    st.divider()
+    st.caption(f"**{selected_profile}** profile chya saved memories:")
 
     if st.button("🔄 Refresh Memories", use_container_width=True):
         st.rerun()
 
-    try:
-        all_mem = memory.get_all(filters=USER_FILTER)
-    except TypeError:
-        all_mem = memory.get_all(user_id=USER_ID)
+    items = get_user_memories(memory, current_user_id)
 
-    items = all_mem.get("results", []) if isinstance(all_mem, dict) else all_mem
-
+    # 3. Saved Memories + Individual Delete Button
     if not items:
-        st.info("Ajun kontihi memory save zali nahiye.")
+        st.info("Ya profile madhe ajun kontihi memory save zali nahiye.")
     else:
         for idx, item in enumerate(items, 1):
-            st.markdown(f"**{idx}.** {item['memory']}")
+            col1, col2 = st.columns([5, 1])
+            with col1:
+                st.markdown(f"**{idx}.** {item['memory']}")
+            with col2:
+                mem_id = item.get("id")
+                if mem_id and st.button("🗑️", key=f"del_{mem_id}", help="Delete this memory"):
+                    memory.delete(mem_id)
+                    st.rerun()
 
     st.divider()
-    if st.button("🗑️ Clear Chat Screen", use_container_width=True):
+    if st.button("🧹 Clear Chat Screen", use_container_width=True):
         st.session_state.messages = []
         st.rerun()
 
 # --- Main Chat Area ---
 st.title("🤖 Self-Learning AI Agent")
-st.caption("Powered by Google Gemini + Mem0 + Qdrant")
+st.caption(f"Powered by Google Gemini + Mem0 + Qdrant | Profile: **{selected_profile}**")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -94,12 +170,17 @@ if user_input := st.chat_input("Kahi hi vichar... (e.g. Who am I?)"):
 
     with st.chat_message("assistant"):
         with st.spinner("Vichar kartoy aani memory check kartoy..."):
-            search_res = memory.search(query=user_input, filters=USER_FILTER, limit=5)
+            try:
+                search_res = memory.search(query=user_input, filters=user_filter, limit=5)
+            except TypeError:
+                search_res = memory.search(query=user_input, user_id=current_user_id, limit=5)
+
             mem_list = search_res.get("results", []) if isinstance(search_res, dict) else search_res
             past_memories = "\n".join([f"- {item['memory']}" for item in mem_list])
 
             prompt = (
                 f"You are a helpful, friendly personal AI assistant.\n"
+                f"Current workspace profile: {selected_profile}\n"
                 f"Here is what you remember about the user from past conversations:\n"
                 f"{past_memories if past_memories else 'No memories saved yet.'}\n\n"
                 f"Reply naturally to the user's message below:\n"
@@ -118,7 +199,7 @@ if user_input := st.chat_input("Kahi hi vichar... (e.g. Who am I?)"):
                     {"role": "user", "content": user_input},
                     {"role": "assistant", "content": reply},
                 ],
-                user_id=USER_ID,
+                user_id=current_user_id,
             )
 
     st.session_state.messages.append({"role": "assistant", "content": reply})
