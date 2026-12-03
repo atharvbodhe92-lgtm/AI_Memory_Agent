@@ -1,0 +1,7 @@
+streamlit
+google-genai
+mem0ai
+qdrant-client
+python-dotenv
+duckduckgo-search
+pypdf

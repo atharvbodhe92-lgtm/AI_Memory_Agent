@@ -12,13 +12,30 @@ except ImportError:
     from duckduckgo_search import DDGS
 
 load_dotenv()
-api_key = os.getenv("GEMINI_API_KEY")
+
+
+def get_secret(key, default=None):
+    val = os.getenv(key)
+    if val:
+        return val
+    try:
+        return st.secrets[key]
+    except Exception:
+        return default
+
+
+api_key = get_secret("GEMINI_API_KEY")
+qdrant_url = get_secret("QDRANT_URL")
+qdrant_api_key = get_secret("QDRANT_API_KEY")
 
 st.set_page_config(page_title="Self-Learning AI Agent", page_icon="🧠", layout="wide")
 
 if not api_key:
-    st.error("Error: .env file madhe GEMINI_API_KEY sapadli nahi!")
+    st.error("Error: GEMINI_API_KEY sapadli nahi! (.env kinva Streamlit Secrets check kara)")
     st.stop()
+
+# Mem0 la Streamlit Cloud var key bhetnyasathi environment madhe set kar
+os.environ["GEMINI_API_KEY"] = api_key
 
 MODEL_NAME = "gemini-3.5-flash-lite"
 EMBEDDING_MODEL = "gemini-embedding-001"
@@ -92,6 +109,22 @@ def extract_pdf_text(uploaded_file, max_chars=15000):
 
 @st.cache_resource
 def init_agent():
+    if qdrant_url and qdrant_api_key:
+        vector_config = {
+            "collection_name": "atharv_ai_memory",
+            "url": qdrant_url,
+            "api_key": qdrant_api_key,
+            "embedding_model_dims": 768,
+        }
+        storage_mode = "Qdrant Cloud ☁️"
+    else:
+        vector_config = {
+            "collection_name": "atharv_ai_memory",
+            "path": "./qdrant_db",
+            "embedding_model_dims": 768,
+        }
+        storage_mode = "Local Qdrant 💻"
+
     config = {
         "llm": {
             "provider": "gemini",
@@ -110,25 +143,22 @@ def init_agent():
         },
         "vector_store": {
             "provider": "qdrant",
-            "config": {
-                "collection_name": "atharv_ai_memory",
-                "path": "./qdrant_db",
-                "embedding_model_dims": 768,
-            },
+            "config": vector_config,
         },
     }
     memory = Memory.from_config(config)
     client = genai.Client(api_key=api_key)
-    return memory, client
+    return memory, client, storage_mode
 
 
-memory, client = init_agent()
+memory, client, storage_mode = init_agent()
 metadata = load_metadata()
 saved_embed_model = metadata.get("embedding_model")
 
 # --- Sidebar ---
 with st.sidebar:
     st.title("🧠 Agent Memory")
+    st.caption(f"Storage: {storage_mode}")
 
     # 1. Multi-Profile Switcher
     selected_profile = st.selectbox("👤 Active Profile", list(PROFILES.keys()))
@@ -139,7 +169,7 @@ with st.sidebar:
         st.session_state.active_profile = selected_profile
         st.session_state.messages = []
 
-    # 2. Smart Tools (Phase 2)
+    # 2. Smart Tools
     st.divider()
     st.subheader("🛠️ Smart Tools")
     use_web_search = st.toggle("🌐 Live Web Search", value=False)
@@ -176,15 +206,30 @@ with st.sidebar:
 
     st.caption(f"**{selected_profile}** profile chya saved memories:")
 
+    # 4. Memory Search Bar (Phase 3)
+    search_query = st.text_input(
+        "🔍 Search memories",
+        placeholder="Type keyword to filter...",
+        label_visibility="collapsed",
+    )
+
     if st.button("🔄 Refresh Memories", use_container_width=True):
         st.rerun()
 
     items = get_user_memories(memory, current_user_id)
 
+    filtered_items = (
+        [item for item in items if search_query.lower() in item.get("memory", "").lower()]
+        if search_query
+        else items
+    )
+
     if not items:
         st.info("Ya profile madhe ajun kontihi memory save zali nahiye.")
+    elif not filtered_items:
+        st.info(f"'{search_query}' sathi kontihi memory sapadli nahi.")
     else:
-        for idx, item in enumerate(items, 1):
+        for idx, item in enumerate(filtered_items, 1):
             col1, col2 = st.columns([4, 1])
             with col1:
                 st.markdown(f"**{idx}.** {item['memory']}")
@@ -193,6 +238,19 @@ with st.sidebar:
                 if mem_id and st.button("✖", key=f"del_{mem_id}", help="Delete this memory"):
                     memory.delete(mem_id)
                     st.rerun()
+
+    # 5. Export Memories Button (Phase 3)
+    if items:
+        export_text = f"Self-Learning AI Agent - {selected_profile} Memories\n" + "=" * 45 + "\n\n"
+        export_text += "\n".join([f"{i}. {item['memory']}" for i, item in enumerate(items, 1)])
+        safe_name = current_user_id.replace(" ", "_").lower()
+        st.download_button(
+            label="📥 Export Memories (.txt)",
+            data=export_text,
+            file_name=f"{safe_name}_memories.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
 
     st.divider()
     if st.button("🧹 Clear Chat Screen", use_container_width=True):
